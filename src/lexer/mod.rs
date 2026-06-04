@@ -1,11 +1,10 @@
-use std::collections::VecDeque;
-use std::iter::Peekable;
-use std::str::Chars;
+use rowan::{GreenNodeBuilder, Language};
 
 use crate::diagnostic::Diagnostic;
+use crate::language::{GlossLanguage, SyntaxKind, SyntaxNode};
 use crate::location::Location;
-use crate::token::Token;
 
+#[derive(Clone, Copy)]
 enum Mode {
     Default,
     Attribute,
@@ -13,408 +12,221 @@ enum Mode {
     Expr(usize),
 }
 
-pub struct Lexer<'a> {
-    input: Peekable<Chars<'a>>,
+struct Lexer<'src> {
+    input: &'src str,
+    pos: usize,
     mode: Vec<Mode>,
-
-    // Read position
     line: usize,
     col: usize,
-    offset: usize,
-
-    token_buffer: VecDeque<LocatedToken>,
     diagnostics: Vec<Diagnostic>,
 }
 
-#[derive(Clone)]
-pub struct LocatedToken {
-    pub token: Token,
-    pub start: Location,
-    pub end: Location,
-}
-
-impl<'a> Lexer<'a> {
-    pub fn new(input: &'a str) -> Self {
+impl<'src> Lexer<'src> {
+    fn new(input: &'src str) -> Self {
         Self {
-            input: input.chars().peekable(),
+            input,
+            pos: 0,
             mode: vec![Mode::Default],
             line: 1,
             col: 1,
-            offset: 0,
-            token_buffer: VecDeque::new(),
             diagnostics: Vec::new(),
         }
     }
 
-    pub fn diagnostics(&self) -> &[Diagnostic] {
-        &self.diagnostics
+    fn location(&self) -> Location {
+        Location {
+            line: self.line,
+            col: self.col,
+            offset: self.pos,
+        }
     }
 
-    fn next_char(&mut self) -> Option<char> {
-        let ch = self.input.next()?;
+    fn peek(&self) -> Option<char> {
+        self.input[self.pos..].chars().next()
+    }
 
-        self.offset += ch.len_utf8();
+    // nth char ahead from current position (0 = same as peek)
+    fn peek_at(&self, n: usize) -> Option<char> {
+        self.input[self.pos..].chars().nth(n)
+    }
 
+    fn advance(&mut self) -> Option<char> {
+        let ch = self.input[self.pos..].chars().next()?;
+        self.pos += ch.len_utf8();
         if ch == '\n' {
             self.line += 1;
             self.col = 1;
         } else {
             self.col += 1;
         }
-
         Some(ch)
     }
 
-    fn peek_char(&mut self) -> Option<&char> {
-        self.input.peek()
-    }
-
-    fn skip_inline_whitespace(&mut self) {
-        while let Some(&c) = self.peek_char() {
-            if c == ' ' || c == '\t' || c == '\r' {
-                self.next_char();
+    fn advance_while(&mut self, mut pred: impl FnMut(char) -> bool) {
+        while let Some(c) = self.peek() {
+            if pred(c) {
+                self.advance();
             } else {
                 break;
             }
         }
     }
 
-    fn read_while<Func>(&mut self, first_char: char, mut should_consume: Func) -> String
-    where
-        Func: FnMut(char) -> bool,
-    {
-        let mut text = first_char.to_string();
-
-        while let Some(&c) = self.peek_char() {
-            if should_consume(c) {
-                text.push(self.next_char().unwrap());
-            } else {
-                break;
-            }
-        }
-
-        text
-    }
-
-    fn read_comment(&mut self, first_char: char) -> Token {
-        let text = self.read_while(first_char, |c| c != '\n');
-
-        Token::Comment(text)
-    }
-
-    fn read_identifier(&mut self, first_char: char) -> Token {
-        let text = self.read_while(first_char, |c| c.is_alphanumeric() || c == '_');
-
-        match text.as_str() {
-            // Types
-            "string" => Token::TypeString,
-            "int" => Token::TypeInt,
-            "float" => Token::TypeFloat,
-            "bool" => Token::TypeBool,
-            "void" => Token::TypeVoid,
-            // Keywords
-            "let" => Token::Let,
-            "func" => Token::Func,
-            "import" => Token::Import,
-            "enum" => Token::Enum,
-            "struct" => Token::Struct,
-            "union" => Token::Union,
-            "if" => Token::If,
-            "else" => Token::Else,
-            "switch" => Token::Switch,
-            "case" => Token::Case,
-            "default" => Token::Default,
-            "for" => Token::For,
-            "in" => Token::In,
-            "loop" => Token::Loop,
-            "while" => Token::While,
-            "match" => Token::Match,
-            "continue" => Token::Continue,
-            "break" => Token::Break,
-            "return" => Token::Return,
-            "pub" => Token::Pub,
-            "type" => Token::Type,
-            "use" => Token::Use,
-            "nil" => Token::Nil,
-
-            _ => Token::Ident(text),
-        }
-    }
-
-    fn read_string(&mut self, start: Location) -> Token {
-        let mut text = String::new();
-
-        loop {
-            match self.next_char() {
-                Some('"') => break,
-                None => {
-                    self.diagnostics.push(Diagnostic {
-                        message: "unclosed string literal".into(),
-                        start,
-                        end: self.location(),
-                    });
+    fn next_token(&mut self) -> Option<(SyntaxKind, &'src str)> {
+        // Emit inline whitespace as Whitespace trivia, except inside element content.
+        if !matches!(self.mode.last(), Some(Mode::Element)) {
+            let ws_start = self.pos;
+            while let Some(c) = self.peek() {
+                if c == ' ' || c == '\t' || c == '\r' {
+                    self.advance();
+                } else {
                     break;
                 }
-                Some('\\') => match self.next_char() {
-                    Some('"') => text.push('"'),
-                    Some('\\') => text.push('\\'),
-                    Some('n') => text.push('\n'),
-                    Some('t') => text.push('\t'),
-                    Some('r') => text.push('\r'),
-                    Some(c) => {
-                        text.push('\\');
-                        text.push(c);
-                    }
-                    None => {
-                        self.diagnostics.push(Diagnostic {
-                            message: "unclosed string literal".into(),
-                            start,
-                            end: self.location(),
-                        });
-                        break;
-                    }
-                },
-                Some(c) => text.push(c),
+            }
+            if self.pos > ws_start {
+                return Some((SyntaxKind::Whitespace, &self.input[ws_start..self.pos]));
             }
         }
 
-        Token::StringLit(text)
-    }
+        let start = self.pos;
+        let loc = self.location();
 
-    fn read_digits(&mut self, mut predicate: impl FnMut(char) -> bool) -> String {
-        let mut digits = String::new();
-
-        while let Some(&c) = self.peek_char() {
-            if predicate(c) {
-                digits.push(self.next_char().unwrap());
-            } else {
-                break;
-            }
-        }
-
-        digits
-    }
-
-    fn read_exponent(&mut self, prefix: String) -> String {
-        match self.peek_char() {
-            Some('e') | Some('E') => {}
-            _ => return prefix,
-        }
-        self.next_char();
-        let sign = match self.peek_char() {
-            Some('+') | Some('-') => self.next_char().unwrap().to_string(),
-            _ => String::new(),
-        };
-        let exp = self.read_digits(|c| c.is_ascii_digit());
-        format!("{prefix}e{sign}{exp}")
-    }
-
-    fn read_number(&mut self, first_char: char) -> Token {
-        if first_char == '0' {
-            match self.peek_char() {
-                Some('x') | Some('X') => {
-                    self.next_char();
-                    let digits = self.read_digits(|c| c.is_ascii_hexdigit() || c == '_');
-                    return Token::IntLit(format!("0x{digits}"));
-                }
-                Some('o') | Some('O') => {
-                    self.next_char();
-                    let digits = self.read_digits(|c| ('0'..='7').contains(&c) || c == '_');
-                    return Token::IntLit(format!("0o{digits}"));
-                }
-                Some('b') | Some('B') => {
-                    self.next_char();
-                    let digits = self.read_digits(|c| c == '0' || c == '1' || c == '_');
-                    return Token::IntLit(format!("0b{digits}"));
-                }
-                _ => {}
-            }
-        }
-
-        let int_part = self.read_while(first_char, |c| c.is_ascii_digit() || c == '_');
-
-        // Tentatively consume '.' to detect floats vs method calls (e.g. 42.method)
-        if self.peek_char() == Some(&'.') {
-            self.next_char();
-            match self.peek_char() {
-                Some(c) if c.is_ascii_digit() => {
-                    let frac = self.read_digits(|c| c.is_ascii_digit() || c == '_');
-                    return Token::FloatLit(self.read_exponent(format!("{int_part}.{frac}")));
-                }
-                Some('e') | Some('E') => {
-                    return Token::FloatLit(self.read_exponent(format!("{int_part}.")));
-                }
-                _ => {
-                    // Was not a float; buffer the period for the next call
-                    let period_start = Location {
-                        line: self.line,
-                        col: self.col - 1,
-                        offset: self.offset - 1,
-                    };
-                    self.token_buffer
-                        .push_back(self.make_token(Token::Period, period_start));
-                    return Token::IntLit(int_part);
-                }
-            }
-        }
-
-        match self.peek_char() {
-            Some('e') | Some('E') => Token::FloatLit(self.read_exponent(int_part)),
-            _ => Token::IntLit(int_part),
-        }
-    }
-
-    pub fn location(&self) -> Location {
-        Location {
-            line: self.line,
-            col: self.col,
-            offset: self.offset,
-        }
-    }
-
-    fn make_token(&self, token: Token, start: Location) -> LocatedToken {
-        LocatedToken {
-            token,
-            start,
-            end: self.location(),
-        }
-    }
-
-    fn illegal(
-        &mut self,
-        raw: impl Into<String>,
-        message: impl Into<String>,
-        start: Location,
-    ) -> LocatedToken {
-        self.diagnostics.push(Diagnostic {
-            message: message.into(),
-            start: start.clone(),
-            end: self.location(),
-        });
-        self.make_token(Token::Illegal(raw.into()), start)
-    }
-
-    pub fn next_token(&mut self) -> LocatedToken {
-        if let Some(lt) = self.token_buffer.pop_front() {
-            return lt;
-        }
-
-        match self.mode.last() {
-            Some(Mode::Element) => {}
-            _ => self.skip_inline_whitespace(),
-        }
-
-        let start = self.location();
-
-        let ch = match self.next_char() {
+        let ch = match self.advance() {
             Some(ch) => ch,
             None => {
                 match self.mode.last() {
                     Some(Mode::Element) | Some(Mode::Attribute) => {
                         self.diagnostics.push(Diagnostic {
                             message: "unclosed element".into(),
-                            start: start.clone(),
+                            start: loc,
                             end: self.location(),
                         });
                     }
                     _ => {}
                 }
-                return self.make_token(Token::Eof, start);
+                return None;
             }
         };
 
-        match self.mode.last() {
-            Some(Mode::Element) => {
-                return match ch {
-                    '{' => {
-                        self.mode.push(Mode::Expr(1));
-                        self.make_token(Token::LBrace, start)
-                    }
-                    '<' => match self.peek_char() {
-                        Some('/') => {
-                            self.next_char(); // consume '/'
-                            let mut ident = String::new();
-                            while let Some(&c) = self.peek_char() {
-                                if c.is_ascii_alphabetic() {
-                                    ident.push(self.next_char().unwrap());
-                                } else if c == '>' {
-                                    self.next_char();
-                                    break;
-                                } else {
-                                    return self.illegal(
-                                        c,
-                                        format!("unexpected character '{c}' in tag name"),
-                                        start,
-                                    );
+        // Element content mode: only text, nested tags, and expression interpolations.
+        if let Some(Mode::Element) = self.mode.last() {
+            return Some(match ch {
+                '{' => {
+                    self.mode.push(Mode::Expr(1));
+                    (SyntaxKind::LBrace, &self.input[start..self.pos])
+                }
+                '<' => match self.peek() {
+                    Some('/') => {
+                        self.advance(); // '/'
+                        loop {
+                            match self.peek() {
+                                Some(c) if c.is_ascii_alphabetic() => {
+                                    self.advance();
                                 }
+                                Some('>') => {
+                                    self.advance();
+                                    break;
+                                }
+                                Some(c) => {
+                                    let err_loc = self.location();
+                                    self.diagnostics.push(Diagnostic {
+                                        message: format!(
+                                            "unexpected character '{c}' in tag name"
+                                        ),
+                                        start: loc,
+                                        end: err_loc,
+                                    });
+                                    return Some((
+                                        SyntaxKind::Error,
+                                        &self.input[start..self.pos],
+                                    ));
+                                }
+                                None => break,
                             }
-                            self.mode.pop();
-                            self.make_token(Token::ElementClose(ident), start)
                         }
-                        Some(c) if c.is_ascii_alphabetic() => {
-                            let first = self.next_char().unwrap();
-                            let ident = self.read_while(first, |c| c.is_ascii_alphabetic());
-                            self.mode.push(Mode::Attribute);
-                            self.make_token(Token::ElementOpen(ident), start)
-                        }
-                        _ => self.illegal(ch, "expected tag name or '/' after '<'", start),
-                    },
-                    _ => {
-                        let mut text = ch.to_string();
-                        while let Some(&c) = self.peek_char() {
-                            if c == '{' || c == '<' {
-                                break;
-                            }
-                            text.push(self.next_char().unwrap());
-                        }
-                        if text.trim().is_empty() {
-                            return self.next_token();
-                        }
-                        self.make_token(Token::ElementText(text), start)
+                        self.mode.pop();
+                        (SyntaxKind::ElementClose, &self.input[start..self.pos])
                     }
-                };
-            }
-            Some(Mode::Attribute) => match ch {
+                    Some(c) if c.is_ascii_alphabetic() => {
+                        self.advance(); // first letter
+                        self.advance_while(|c| c.is_ascii_alphabetic());
+                        self.mode.push(Mode::Attribute);
+                        (SyntaxKind::ElementOpen, &self.input[start..self.pos])
+                    }
+                    _ => {
+                        let err_loc = self.location();
+                        self.diagnostics.push(Diagnostic {
+                            message: "expected tag name or '/' after '<'".into(),
+                            start: loc,
+                            end: err_loc,
+                        });
+                        (SyntaxKind::Error, &self.input[start..self.pos])
+                    }
+                },
+                _ => {
+                    self.advance_while(|c| c != '{' && c != '<');
+                    let text = &self.input[start..self.pos];
+                    // Whitespace-only content between tags becomes Whitespace trivia.
+                    let kind = if text.trim().is_empty() {
+                        SyntaxKind::Whitespace
+                    } else {
+                        SyntaxKind::ElementText
+                    };
+                    (kind, text)
+                }
+            });
+        }
+
+        // Attribute mode: handle attribute-specific chars; others fall through to the main match.
+        if let Some(Mode::Attribute) = self.mode.last() {
+            match ch {
                 '>' => {
                     self.mode.pop();
                     self.mode.push(Mode::Element);
-                    return self.make_token(Token::ElementOpenEnd, start);
+                    return Some((SyntaxKind::ElementOpenEnd, &self.input[start..self.pos]));
                 }
-                '/' => match self.peek_char() {
-                    Some(&'>') => {
-                        self.next_char(); // consume '>'
-                        self.mode.pop(); // pop Attribute; self-closing has no children
-                        return self.make_token(Token::ElementVoidEnd, start);
+                '/' => match self.peek() {
+                    Some('>') => {
+                        self.advance();
+                        self.mode.pop();
+                        return Some((SyntaxKind::ElementVoidEnd, &self.input[start..self.pos]));
                     }
-                    _ => return self.illegal(ch, "expected '>' after '/'", start),
+                    _ => {
+                        let err_loc = self.location();
+                        self.diagnostics.push(Diagnostic {
+                            message: "expected '>' after '/'".into(),
+                            start: loc,
+                            end: err_loc,
+                        });
+                        return Some((SyntaxKind::Error, &self.input[start..self.pos]));
+                    }
                 },
                 c if c.is_ascii_alphabetic() => {
-                    let attr = self.read_while(ch, |c| c.is_ascii_alphabetic() || c == '-');
-                    return self.make_token(Token::ElementAttr(attr), start);
+                    self.advance_while(|c| c.is_ascii_alphabetic() || c == '-');
+                    return Some((SyntaxKind::ElementAttr, &self.input[start..self.pos]));
                 }
-                '=' => return self.make_token(Token::Assign, start),
+                '=' => return Some((SyntaxKind::Assign, &self.input[start..self.pos])),
                 '{' => {
                     self.mode.push(Mode::Expr(1));
-                    return self.make_token(Token::LBrace, start);
+                    return Some((SyntaxKind::LBrace, &self.input[start..self.pos]));
                 }
-                _ => {} // fall through to default lexing
-            },
-            _ => {} // Default / Expr — fall through
+                _ => {} // fall through to main match (handles '"', '\n', etc.)
+            }
         }
 
-        let token = match ch {
-            '\n' => Token::LineBreak,
+        // Default / Expr / Attribute fallthrough matching.
+        let kind = match ch {
+            '\n' => SyntaxKind::LineBreak,
 
-            // Simple delimiters
-            '(' => Token::LParen,
-            ')' => Token::RParen,
-            '[' => Token::LBracket,
-            ']' => Token::RBracket,
+            '(' => SyntaxKind::LParen,
+            ')' => SyntaxKind::RParen,
+            '[' => SyntaxKind::LBracket,
+            ']' => SyntaxKind::RBracket,
             '{' => {
                 if let Some(Mode::Expr(d)) = self.mode.last_mut() {
                     *d += 1;
                 }
-                Token::LBrace
+                SyntaxKind::LBrace
             }
             '}' => {
                 match self.mode.last_mut() {
@@ -426,161 +238,324 @@ impl<'a> Lexer<'a> {
                     }
                     _ => {}
                 }
-                Token::RBrace
+                SyntaxKind::RBrace
             }
-            ',' => Token::Comma,
-            ':' => Token::Colon,
-            ';' => Token::SemiColon,
-            '@' => Token::At,
-            '.' => Token::Period,
-            '\'' => Token::Tick,
-            '`' => Token::Backtick,
+            ',' => SyntaxKind::Comma,
+            ':' => SyntaxKind::Colon,
+            ';' => SyntaxKind::SemiColon,
+            '@' => SyntaxKind::At,
+            '.' => SyntaxKind::Period,
+            '\'' => SyntaxKind::Tick,
+            '`' => SyntaxKind::Backtick,
+            '~' => SyntaxKind::BitwiseNot,
+            '%' => SyntaxKind::Mod,
+            '*' => SyntaxKind::Mul,
+            '^' => SyntaxKind::BitwiseXOr,
 
-            // Simple operators
-            '~' => Token::BitwiseNot,
-            '%' => Token::Mod,
-            '*' => Token::Mul,
-            '^' => Token::BitwiseXOr,
-
-            // Multi-char operators
-            '=' => match self.peek_char() {
+            '=' => match self.peek() {
                 Some('=') => {
-                    self.next_char();
-                    Token::Equal
+                    self.advance();
+                    SyntaxKind::Equal
                 }
                 Some('>') => {
-                    self.next_char();
-                    Token::FatArrow
+                    self.advance();
+                    SyntaxKind::FatArrow
                 }
-                _ => Token::Assign,
+                _ => SyntaxKind::Assign,
             },
-            '+' => match self.peek_char() {
+            '+' => match self.peek() {
                 Some('+') => {
-                    self.next_char();
-                    Token::Increment
+                    self.advance();
+                    SyntaxKind::Increment
                 }
-                _ => Token::Plus,
+                _ => SyntaxKind::Plus,
             },
-            '-' => match self.peek_char() {
+            '-' => match self.peek() {
                 Some('-') => {
-                    self.next_char();
-                    Token::Decrement
+                    self.advance();
+                    SyntaxKind::Decrement
                 }
-                _ => Token::Minus,
+                _ => SyntaxKind::Minus,
             },
-            '!' => match self.peek_char() {
+            '!' => match self.peek() {
                 Some('=') => {
-                    self.next_char();
-                    Token::NotEqual
+                    self.advance();
+                    SyntaxKind::NotEqual
                 }
-                _ => Token::Bang,
+                _ => SyntaxKind::Bang,
             },
-            '<' => match self.peek_char() {
+            '<' => match self.peek() {
                 Some('<') => {
-                    self.next_char();
-                    Token::ShiftLeft
+                    self.advance();
+                    SyntaxKind::ShiftLeft
                 }
                 Some('=') => {
-                    self.next_char();
-                    Token::LessOrEqual
+                    self.advance();
+                    SyntaxKind::LessOrEqual
                 }
-
-                // Element close tag (reached only from Default mode)
                 Some('/') => {
-                    self.next_char();
-                    let mut ident = String::new();
-                    while let Some(&ch) = self.peek_char() {
-                        if ch.is_ascii_alphabetic() {
-                            ident.push(self.next_char().unwrap());
-                        } else if ch == '>' {
-                            self.next_char();
-                            break;
-                        } else {
-                            return self.illegal(
-                                ch,
-                                format!("unexpected character '{ch}' in tag name"),
-                                start,
-                            );
+                    self.advance(); // '/'
+                    let tag_start = self.pos;
+                    loop {
+                        match self.peek() {
+                            Some(c) if c.is_ascii_alphabetic() => {
+                                self.advance();
+                            }
+                            Some('>') => {
+                                self.advance();
+                                break;
+                            }
+                            Some(c) => {
+                                let err_loc = self.location();
+                                self.diagnostics.push(Diagnostic {
+                                    message: format!(
+                                        "unexpected character '{c}' in tag name"
+                                    ),
+                                    start: loc,
+                                    end: err_loc,
+                                });
+                                return Some((SyntaxKind::Error, &self.input[start..self.pos]));
+                            }
+                            None => break,
                         }
                     }
-                    if ident.is_empty() {
-                        return self.illegal("</", "expected tag name after '</>'", start);
+                    if self.pos == tag_start + 0 && self.input[tag_start..self.pos].is_empty() {
+                        let err_loc = self.location();
+                        self.diagnostics.push(Diagnostic {
+                            message: "expected tag name after '</'".into(),
+                            start: loc,
+                            end: err_loc,
+                        });
+                        return Some((SyntaxKind::Error, &self.input[start..self.pos]));
                     }
-                    Token::ElementClose(ident)
+                    SyntaxKind::ElementClose
                 }
-
-                // Element open tag
                 Some(c) if c.is_ascii_alphabetic() => {
-                    let ch = self.next_char().unwrap();
-                    let ident = self.read_while(ch, |c| c.is_ascii_alphabetic());
+                    self.advance(); // first letter
+                    self.advance_while(|c| c.is_ascii_alphabetic());
                     self.mode.push(Mode::Attribute);
-                    return self.make_token(Token::ElementOpen(ident), start);
+                    SyntaxKind::ElementOpen
                 }
-
-                _ => Token::LessThan,
+                _ => SyntaxKind::LessThan,
             },
-            '>' => match self.peek_char() {
+            '>' => match self.peek() {
                 Some('>') => {
-                    self.next_char();
-                    Token::ShiftRight
+                    self.advance();
+                    SyntaxKind::ShiftRight
                 }
                 Some('=') => {
-                    self.next_char();
-                    Token::GreaterOrEqual
+                    self.advance();
+                    SyntaxKind::GreaterOrEqual
                 }
-                _ => Token::GreaterThan,
+                _ => SyntaxKind::GreaterThan,
             },
-            '&' => match self.peek_char() {
+            '&' => match self.peek() {
                 Some('&') => {
-                    self.next_char();
-                    Token::And
+                    self.advance();
+                    SyntaxKind::And
                 }
-                _ => Token::BitwiseAnd,
+                _ => SyntaxKind::BitwiseAnd,
             },
-            '|' => match self.peek_char() {
+            '|' => match self.peek() {
                 Some('|') => {
-                    self.next_char();
-                    Token::Or
+                    self.advance();
+                    SyntaxKind::Or
                 }
-                _ => Token::BitwiseOr,
+                _ => SyntaxKind::BitwiseOr,
             },
-            '?' => match self.peek_char() {
+            '?' => match self.peek() {
                 Some('.') => {
-                    self.next_char();
-                    Token::OptionalChain
+                    self.advance();
+                    SyntaxKind::OptionalChain
                 }
-                _ => return self.illegal(ch, "'?' must be followed by '.'", start),
+                _ => {
+                    let err_loc = self.location();
+                    self.diagnostics.push(Diagnostic {
+                        message: "'?' must be followed by '.'".into(),
+                        start: loc,
+                        end: err_loc,
+                    });
+                    SyntaxKind::Error
+                }
             },
-
-            '/' => match self.peek_char() {
-                Some('/') => self.read_comment(ch),
-                _ => Token::Div,
+            '/' => match self.peek() {
+                Some('/') => {
+                    self.advance_while(|c| c != '\n');
+                    SyntaxKind::Comment
+                }
+                _ => SyntaxKind::Div,
             },
-
-            'a'..='z' | 'A'..='Z' | '_' => self.read_identifier(ch),
-
-            '0'..='9' => self.read_number(ch),
-
-            '"' => self.read_string(start.clone()),
-
-            _ => return self.illegal(ch, format!("unexpected character '{ch}'"), start),
+            'a'..='z' | 'A'..='Z' | '_' => {
+                self.advance_while(|c| c.is_alphanumeric() || c == '_');
+                match &self.input[start..self.pos] {
+                    "string" => SyntaxKind::TypeString,
+                    "int" => SyntaxKind::TypeInt,
+                    "float" => SyntaxKind::TypeFloat,
+                    "bool" => SyntaxKind::TypeBool,
+                    "void" => SyntaxKind::TypeVoid,
+                    "let" => SyntaxKind::Let,
+                    "func" => SyntaxKind::Func,
+                    "import" => SyntaxKind::Import,
+                    "enum" => SyntaxKind::Enum,
+                    "struct" => SyntaxKind::Struct,
+                    "union" => SyntaxKind::Union,
+                    "if" => SyntaxKind::If,
+                    "else" => SyntaxKind::Else,
+                    "switch" => SyntaxKind::Switch,
+                    "case" => SyntaxKind::Case,
+                    "default" => SyntaxKind::Default,
+                    "for" => SyntaxKind::For,
+                    "in" => SyntaxKind::In,
+                    "loop" => SyntaxKind::Loop,
+                    "while" => SyntaxKind::While,
+                    "match" => SyntaxKind::Match,
+                    "continue" => SyntaxKind::Continue,
+                    "break" => SyntaxKind::Break,
+                    "return" => SyntaxKind::Return,
+                    "pub" => SyntaxKind::Pub,
+                    "type" => SyntaxKind::Type,
+                    "use" => SyntaxKind::Use,
+                    "nil" => SyntaxKind::Nil,
+                    _ => SyntaxKind::Ident,
+                }
+            }
+            '0'..='9' => self.lex_number(start),
+            '"' => self.lex_string(start, loc),
+            _ => {
+                let err_loc = self.location();
+                self.diagnostics.push(Diagnostic {
+                    message: format!("unexpected character '{ch}'"),
+                    start: loc,
+                    end: err_loc,
+                });
+                SyntaxKind::Error
+            }
         };
 
-        self.make_token(token, start)
+        Some((kind, &self.input[start..self.pos]))
+    }
+
+    fn lex_number(&mut self, start: usize) -> SyntaxKind {
+        let first = self.input[start..].chars().next().unwrap();
+
+        if first == '0' {
+            match self.peek() {
+                Some('x') | Some('X') => {
+                    self.advance();
+                    self.advance_while(|c| c.is_ascii_hexdigit() || c == '_');
+                    return SyntaxKind::IntLit;
+                }
+                Some('o') | Some('O') => {
+                    self.advance();
+                    self.advance_while(|c| ('0'..='7').contains(&c) || c == '_');
+                    return SyntaxKind::IntLit;
+                }
+                Some('b') | Some('B') => {
+                    self.advance();
+                    self.advance_while(|c| c == '0' || c == '1' || c == '_');
+                    return SyntaxKind::IntLit;
+                }
+                _ => {}
+            }
+        }
+
+        self.advance_while(|c| c.is_ascii_digit() || c == '_');
+
+        if self.peek() == Some('.') {
+            match self.peek_at(1) {
+                Some(c) if c.is_ascii_digit() => {
+                    self.advance(); // '.'
+                    self.advance_while(|c| c.is_ascii_digit() || c == '_');
+                    self.advance_exponent();
+                    return SyntaxKind::FloatLit;
+                }
+                Some('e') | Some('E') => {
+                    self.advance(); // '.'
+                    self.advance_exponent();
+                    return SyntaxKind::FloatLit;
+                }
+                _ => return SyntaxKind::IntLit,
+            }
+        }
+
+        if matches!(self.peek(), Some('e') | Some('E')) {
+            self.advance_exponent();
+            return SyntaxKind::FloatLit;
+        }
+
+        SyntaxKind::IntLit
+    }
+
+    fn advance_exponent(&mut self) {
+        if !matches!(self.peek(), Some('e') | Some('E')) {
+            return;
+        }
+        self.advance();
+        if matches!(self.peek(), Some('+') | Some('-')) {
+            self.advance();
+        }
+        self.advance_while(|c: char| c.is_ascii_digit());
+    }
+
+    fn lex_string(&mut self, _start: usize, loc: Location) -> SyntaxKind {
+        loop {
+            match self.advance() {
+                Some('"') => break,
+                None => {
+                    self.diagnostics.push(Diagnostic {
+                        message: "unclosed string literal".into(),
+                        start: loc,
+                        end: self.location(),
+                    });
+                    break;
+                }
+                Some('\\') => {
+                    if self.advance().is_none() {
+                        self.diagnostics.push(Diagnostic {
+                            message: "unclosed string literal".into(),
+                            start: loc,
+                            end: self.location(),
+                        });
+                        break;
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        SyntaxKind::StringLit
+    }
+
+    fn run(mut self) -> (Vec<(SyntaxKind, &'src str)>, Vec<Diagnostic>) {
+        let mut tokens = Vec::new();
+        while let Some(tok) = self.next_token() {
+            tokens.push(tok);
+        }
+        (tokens, self.diagnostics)
     }
 }
 
-impl Iterator for Lexer<'_> {
-    type Item = LocatedToken;
+/// Tokenize `input` into a flat list of `(SyntaxKind, text_slice)` pairs.
+///
+/// All characters are represented — whitespace is emitted as [`SyntaxKind::Whitespace`]
+/// trivia so the token stream is lossless. Diagnostics are collected alongside.
+pub fn tokenize(input: &str) -> (Vec<(SyntaxKind, &str)>, Vec<Diagnostic>) {
+    Lexer::new(input).run()
+}
 
-    fn next(&mut self) -> Option<Self::Item> {
-        let lt = self.next_token();
-        if lt.token == Token::Eof {
-            None
-        } else {
-            Some(lt)
-        }
+/// Build a lossless rowan CST from `input`.
+///
+/// The returned [`SyntaxNode`] has kind [`SyntaxKind::Root`] and contains all
+/// tokens as direct children. A structured tree is produced by the parse stage.
+pub fn build_syntax_tree(input: &str) -> (SyntaxNode, Vec<Diagnostic>) {
+    let (tokens, diagnostics) = tokenize(input);
+    let mut builder = GreenNodeBuilder::new();
+    builder.start_node(GlossLanguage::kind_to_raw(SyntaxKind::Root));
+    for (kind, text) in &tokens {
+        builder.token(GlossLanguage::kind_to_raw(*kind), text);
     }
+    builder.finish_node();
+    let green = builder.finish();
+    (SyntaxNode::new_root(green), diagnostics)
 }
 
 #[cfg(test)]

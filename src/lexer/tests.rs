@@ -1,50 +1,50 @@
 use super::*;
-use crate::token::Token;
+use crate::language::SyntaxKind;
 
-fn lex(input: &str) -> Vec<Token> {
-    Lexer::new(input).map(|lt| lt.token).collect()
+// Returns all non-Whitespace tokens as (kind, text) pairs.
+fn lex<'a>(input: &'a str) -> Vec<(SyntaxKind, &'a str)> {
+    tokenize(input)
+        .0
+        .into_iter()
+        .filter(|(k, _)| *k != SyntaxKind::Whitespace)
+        .collect()
 }
 
 fn lex_diagnostics(input: &str) -> Vec<String> {
-    let mut lexer = Lexer::new(input);
-    let _: Vec<_> = lexer.by_ref().collect();
-    lexer
-        .diagnostics()
-        .iter()
-        .map(|d| d.message.clone())
-        .collect()
+    tokenize(input).1.into_iter().map(|d| d.message).collect()
 }
 
 #[test]
 fn keywords() {
     assert_eq!(
-        lex(
-            "let func import enum struct union if else switch case default for in loop while match continue break return pub type use nil"
-        ),
+        lex("let func import enum struct union if else switch case default for in loop while match continue break return pub type use nil")
+            .iter()
+            .map(|(k, _)| *k)
+            .collect::<Vec<_>>(),
         vec![
-            Token::Let,
-            Token::Func,
-            Token::Import,
-            Token::Enum,
-            Token::Struct,
-            Token::Union,
-            Token::If,
-            Token::Else,
-            Token::Switch,
-            Token::Case,
-            Token::Default,
-            Token::For,
-            Token::In,
-            Token::Loop,
-            Token::While,
-            Token::Match,
-            Token::Continue,
-            Token::Break,
-            Token::Return,
-            Token::Pub,
-            Token::Type,
-            Token::Use,
-            Token::Nil,
+            SyntaxKind::Let,
+            SyntaxKind::Func,
+            SyntaxKind::Import,
+            SyntaxKind::Enum,
+            SyntaxKind::Struct,
+            SyntaxKind::Union,
+            SyntaxKind::If,
+            SyntaxKind::Else,
+            SyntaxKind::Switch,
+            SyntaxKind::Case,
+            SyntaxKind::Default,
+            SyntaxKind::For,
+            SyntaxKind::In,
+            SyntaxKind::Loop,
+            SyntaxKind::While,
+            SyntaxKind::Match,
+            SyntaxKind::Continue,
+            SyntaxKind::Break,
+            SyntaxKind::Return,
+            SyntaxKind::Pub,
+            SyntaxKind::Type,
+            SyntaxKind::Use,
+            SyntaxKind::Nil,
         ]
     );
 }
@@ -52,13 +52,16 @@ fn keywords() {
 #[test]
 fn type_keywords() {
     assert_eq!(
-        lex("string int float bool void"),
+        lex("string int float bool void")
+            .iter()
+            .map(|(k, _)| *k)
+            .collect::<Vec<_>>(),
         vec![
-            Token::TypeString,
-            Token::TypeInt,
-            Token::TypeFloat,
-            Token::TypeBool,
-            Token::TypeVoid
+            SyntaxKind::TypeString,
+            SyntaxKind::TypeInt,
+            SyntaxKind::TypeFloat,
+            SyntaxKind::TypeBool,
+            SyntaxKind::TypeVoid,
         ]
     );
 }
@@ -68,55 +71,50 @@ fn identifier_not_keyword() {
     assert_eq!(
         lex("fooBar _x hello"),
         vec![
-            Token::Ident("fooBar".into()),
-            Token::Ident("_x".into()),
-            Token::Ident("hello".into()),
+            (SyntaxKind::Ident, "fooBar"),
+            (SyntaxKind::Ident, "_x"),
+            (SyntaxKind::Ident, "hello"),
         ]
     );
 }
 
 #[test]
 fn decimal_integer() {
-    assert_eq!(lex("0"), vec![Token::IntLit("0".into())]);
-    assert_eq!(lex("42"), vec![Token::IntLit("42".into())]);
-    assert_eq!(lex("1_000_000"), vec![Token::IntLit("1_000_000".into())]);
+    assert_eq!(lex("0"), vec![(SyntaxKind::IntLit, "0")]);
+    assert_eq!(lex("42"), vec![(SyntaxKind::IntLit, "42")]);
+    assert_eq!(lex("1_000_000"), vec![(SyntaxKind::IntLit, "1_000_000")]);
 }
 
 #[test]
 fn hex_integer() {
-    assert_eq!(lex("0xFF"), vec![Token::IntLit("0xFF".into())]);
-    assert_eq!(
-        lex("0XDead_Beef"),
-        vec![Token::IntLit("0xDead_Beef".into())]
-    );
+    assert_eq!(lex("0xFF"), vec![(SyntaxKind::IntLit, "0xFF")]);
+    // Raw text is preserved; no case normalisation.
+    assert_eq!(lex("0XDead_Beef"), vec![(SyntaxKind::IntLit, "0XDead_Beef")]);
 }
 
 #[test]
 fn octal_integer() {
-    assert_eq!(lex("0o777"), vec![Token::IntLit("0o777".into())]);
-    assert_eq!(lex("0O010"), vec![Token::IntLit("0o010".into())]);
+    assert_eq!(lex("0o777"), vec![(SyntaxKind::IntLit, "0o777")]);
+    assert_eq!(lex("0O010"), vec![(SyntaxKind::IntLit, "0O010")]);
 }
 
 #[test]
 fn binary_integer() {
-    assert_eq!(lex("0b1010"), vec![Token::IntLit("0b1010".into())]);
-    assert_eq!(
-        lex("0B1111_0000"),
-        vec![Token::IntLit("0b1111_0000".into())]
-    );
+    assert_eq!(lex("0b1010"), vec![(SyntaxKind::IntLit, "0b1010")]);
+    assert_eq!(lex("0B1111_0000"), vec![(SyntaxKind::IntLit, "0B1111_0000")]);
 }
 
 #[test]
 fn float_with_fraction() {
-    assert_eq!(lex("3.14"), vec![Token::FloatLit("3.14".into())]);
-    assert_eq!(lex("0.5"), vec![Token::FloatLit("0.5".into())]);
+    assert_eq!(lex("3.14"), vec![(SyntaxKind::FloatLit, "3.14")]);
+    assert_eq!(lex("0.5"), vec![(SyntaxKind::FloatLit, "0.5")]);
 }
 
 #[test]
 fn float_with_exponent() {
-    assert_eq!(lex("1e10"), vec![Token::FloatLit("1e10".into())]);
-    assert_eq!(lex("2.5e+3"), vec![Token::FloatLit("2.5e+3".into())]);
-    assert_eq!(lex("9.0e-4"), vec![Token::FloatLit("9.0e-4".into())]);
+    assert_eq!(lex("1e10"), vec![(SyntaxKind::FloatLit, "1e10")]);
+    assert_eq!(lex("2.5e+3"), vec![(SyntaxKind::FloatLit, "2.5e+3")]);
+    assert_eq!(lex("9.0e-4"), vec![(SyntaxKind::FloatLit, "9.0e-4")]);
 }
 
 #[test]
@@ -124,9 +122,9 @@ fn integer_dot_method_does_not_consume_period() {
     assert_eq!(
         lex("42.foo"),
         vec![
-            Token::IntLit("42".into()),
-            Token::Period,
-            Token::Ident("foo".into()),
+            (SyntaxKind::IntLit, "42"),
+            (SyntaxKind::Period, "."),
+            (SyntaxKind::Ident, "foo"),
         ]
     );
 }
@@ -134,15 +132,18 @@ fn integer_dot_method_does_not_consume_period() {
 #[test]
 fn single_char_operators() {
     assert_eq!(
-        lex("+ - * / % ~ ^"),
+        lex("+ - * / % ~ ^")
+            .iter()
+            .map(|(k, _)| *k)
+            .collect::<Vec<_>>(),
         vec![
-            Token::Plus,
-            Token::Minus,
-            Token::Mul,
-            Token::Div,
-            Token::Mod,
-            Token::BitwiseNot,
-            Token::BitwiseXOr,
+            SyntaxKind::Plus,
+            SyntaxKind::Minus,
+            SyntaxKind::Mul,
+            SyntaxKind::Div,
+            SyntaxKind::Mod,
+            SyntaxKind::BitwiseNot,
+            SyntaxKind::BitwiseXOr,
         ]
     );
 }
@@ -150,20 +151,23 @@ fn single_char_operators() {
 #[test]
 fn multi_char_operators() {
     assert_eq!(
-        lex("== != <= >= << >> && || ++ -- => ?."),
+        lex("== != <= >= << >> && || ++ -- => ?.")
+            .iter()
+            .map(|(k, _)| *k)
+            .collect::<Vec<_>>(),
         vec![
-            Token::Equal,
-            Token::NotEqual,
-            Token::LessOrEqual,
-            Token::GreaterOrEqual,
-            Token::ShiftLeft,
-            Token::ShiftRight,
-            Token::And,
-            Token::Or,
-            Token::Increment,
-            Token::Decrement,
-            Token::FatArrow,
-            Token::OptionalChain,
+            SyntaxKind::Equal,
+            SyntaxKind::NotEqual,
+            SyntaxKind::LessOrEqual,
+            SyntaxKind::GreaterOrEqual,
+            SyntaxKind::ShiftLeft,
+            SyntaxKind::ShiftRight,
+            SyntaxKind::And,
+            SyntaxKind::Or,
+            SyntaxKind::Increment,
+            SyntaxKind::Decrement,
+            SyntaxKind::FatArrow,
+            SyntaxKind::OptionalChain,
         ]
     );
 }
@@ -171,13 +175,16 @@ fn multi_char_operators() {
 #[test]
 fn single_char_fallback_operators() {
     assert_eq!(
-        lex("= < > & |"),
+        lex("= < > & |")
+            .iter()
+            .map(|(k, _)| *k)
+            .collect::<Vec<_>>(),
         vec![
-            Token::Assign,
-            Token::LessThan,
-            Token::GreaterThan,
-            Token::BitwiseAnd,
-            Token::BitwiseOr,
+            SyntaxKind::Assign,
+            SyntaxKind::LessThan,
+            SyntaxKind::GreaterThan,
+            SyntaxKind::BitwiseAnd,
+            SyntaxKind::BitwiseOr,
         ]
     );
 }
@@ -185,19 +192,22 @@ fn single_char_fallback_operators() {
 #[test]
 fn delimiters() {
     assert_eq!(
-        lex("( ) [ ] { } , : ; @ ."),
+        lex("( ) [ ] { } , : ; @ .")
+            .iter()
+            .map(|(k, _)| *k)
+            .collect::<Vec<_>>(),
         vec![
-            Token::LParen,
-            Token::RParen,
-            Token::LBracket,
-            Token::RBracket,
-            Token::LBrace,
-            Token::RBrace,
-            Token::Comma,
-            Token::Colon,
-            Token::SemiColon,
-            Token::At,
-            Token::Period,
+            SyntaxKind::LParen,
+            SyntaxKind::RParen,
+            SyntaxKind::LBracket,
+            SyntaxKind::RBracket,
+            SyntaxKind::LBrace,
+            SyntaxKind::RBrace,
+            SyntaxKind::Comma,
+            SyntaxKind::Colon,
+            SyntaxKind::SemiColon,
+            SyntaxKind::At,
+            SyntaxKind::Period,
         ]
     );
 }
@@ -206,7 +216,7 @@ fn delimiters() {
 fn line_comment() {
     assert_eq!(
         lex("// hello world"),
-        vec![Token::Comment("// hello world".into())]
+        vec![(SyntaxKind::Comment, "// hello world")]
     );
 }
 
@@ -215,9 +225,9 @@ fn comment_does_not_consume_next_line() {
     assert_eq!(
         lex("// comment\nlet"),
         vec![
-            Token::Comment("// comment".into()),
-            Token::LineBreak,
-            Token::Let,
+            (SyntaxKind::Comment, "// comment"),
+            (SyntaxKind::LineBreak, "\n"),
+            (SyntaxKind::Let, "let"),
         ]
     );
 }
@@ -226,7 +236,7 @@ fn comment_does_not_consume_next_line() {
 fn string_literal() {
     assert_eq!(
         lex("\"Hello World\""),
-        vec![Token::StringLit("Hello World".into())]
+        vec![(SyntaxKind::StringLit, "\"Hello World\"")]
     );
 }
 
@@ -248,33 +258,35 @@ fn question_mark_alone_emits_diagnostic() {
 
 #[test]
 fn unclosed_string_emits_diagnostic() {
-    assert_eq!(lex("\"hello"), vec![Token::StringLit("hello".into())]);
+    // Token is still produced with whatever text was consumed.
+    assert_eq!(lex("\"hello"), vec![(SyntaxKind::StringLit, "\"hello")]);
     assert_eq!(lex_diagnostics("\"hello"), vec!["unclosed string literal"]);
 }
 
 #[test]
 fn string_escape_sequences() {
+    // The CST stores raw source text; escape interpretation is a later concern.
     assert_eq!(
         lex("\"Hello \\\"World\\\"\""),
-        vec![Token::StringLit("Hello \"World\"".into())]
+        vec![(SyntaxKind::StringLit, "\"Hello \\\"World\\\"\"")]
     );
     assert_eq!(
         lex("\"line1\\nline2\""),
-        vec![Token::StringLit("line1\nline2".into())]
+        vec![(SyntaxKind::StringLit, "\"line1\\nline2\"")]
     );
     assert_eq!(
         lex("\"tab\\there\""),
-        vec![Token::StringLit("tab\there".into())]
+        vec![(SyntaxKind::StringLit, "\"tab\\there\"")]
     );
     assert_eq!(
         lex("\"back\\\\slash\""),
-        vec![Token::StringLit("back\\slash".into())]
+        vec![(SyntaxKind::StringLit, "\"back\\\\slash\"")]
     );
 }
 
 #[test]
 fn illegal_character() {
-    assert_eq!(lex("£"), vec![Token::Illegal("£".into())]);
+    assert_eq!(lex("£"), vec![(SyntaxKind::Error, "£")]);
 }
 
 #[test]
@@ -282,15 +294,15 @@ fn elements() {
     assert_eq!(
         lex("<div id=\"test\">Hello World</div><hr/>"),
         vec![
-            Token::ElementOpen(String::from("div")),
-            Token::ElementAttr(String::from("id")),
-            Token::Assign,
-            Token::StringLit(String::from("test")),
-            Token::ElementOpenEnd,
-            Token::ElementText(String::from("Hello World")),
-            Token::ElementClose(String::from("div")),
-            Token::ElementOpen(String::from("hr")),
-            Token::ElementVoidEnd,
+            (SyntaxKind::ElementOpen, "<div"),
+            (SyntaxKind::ElementAttr, "id"),
+            (SyntaxKind::Assign, "="),
+            (SyntaxKind::StringLit, "\"test\""),
+            (SyntaxKind::ElementOpenEnd, ">"),
+            (SyntaxKind::ElementText, "Hello World"),
+            (SyntaxKind::ElementClose, "</div>"),
+            (SyntaxKind::ElementOpen, "<hr"),
+            (SyntaxKind::ElementVoidEnd, "/>"),
         ]
     );
 }
@@ -300,12 +312,12 @@ fn element_content_interpolation() {
     assert_eq!(
         lex("<div>{name}</div>"),
         vec![
-            Token::ElementOpen("div".into()),
-            Token::ElementOpenEnd,
-            Token::LBrace,
-            Token::Ident("name".into()),
-            Token::RBrace,
-            Token::ElementClose("div".into()),
+            (SyntaxKind::ElementOpen, "<div"),
+            (SyntaxKind::ElementOpenEnd, ">"),
+            (SyntaxKind::LBrace, "{"),
+            (SyntaxKind::Ident, "name"),
+            (SyntaxKind::RBrace, "}"),
+            (SyntaxKind::ElementClose, "</div>"),
         ]
     );
 }
@@ -315,14 +327,14 @@ fn element_attr_expression() {
     assert_eq!(
         lex("<div id={name}></div>"),
         vec![
-            Token::ElementOpen("div".into()),
-            Token::ElementAttr("id".into()),
-            Token::Assign,
-            Token::LBrace,
-            Token::Ident("name".into()),
-            Token::RBrace,
-            Token::ElementOpenEnd,
-            Token::ElementClose("div".into()),
+            (SyntaxKind::ElementOpen, "<div"),
+            (SyntaxKind::ElementAttr, "id"),
+            (SyntaxKind::Assign, "="),
+            (SyntaxKind::LBrace, "{"),
+            (SyntaxKind::Ident, "name"),
+            (SyntaxKind::RBrace, "}"),
+            (SyntaxKind::ElementOpenEnd, ">"),
+            (SyntaxKind::ElementClose, "</div>"),
         ]
     );
 }
@@ -332,13 +344,13 @@ fn element_mixed_content() {
     assert_eq!(
         lex("<div>Hello {world}</div>"),
         vec![
-            Token::ElementOpen("div".into()),
-            Token::ElementOpenEnd,
-            Token::ElementText("Hello ".into()),
-            Token::LBrace,
-            Token::Ident("world".into()),
-            Token::RBrace,
-            Token::ElementClose("div".into()),
+            (SyntaxKind::ElementOpen, "<div"),
+            (SyntaxKind::ElementOpenEnd, ">"),
+            (SyntaxKind::ElementText, "Hello "),
+            (SyntaxKind::LBrace, "{"),
+            (SyntaxKind::Ident, "world"),
+            (SyntaxKind::RBrace, "}"),
+            (SyntaxKind::ElementClose, "</div>"),
         ]
     );
 }
@@ -348,13 +360,13 @@ fn element_nested() {
     assert_eq!(
         lex("<div><span>hi</span></div>"),
         vec![
-            Token::ElementOpen("div".into()),
-            Token::ElementOpenEnd,
-            Token::ElementOpen("span".into()),
-            Token::ElementOpenEnd,
-            Token::ElementText("hi".into()),
-            Token::ElementClose("span".into()),
-            Token::ElementClose("div".into()),
+            (SyntaxKind::ElementOpen, "<div"),
+            (SyntaxKind::ElementOpenEnd, ">"),
+            (SyntaxKind::ElementOpen, "<span"),
+            (SyntaxKind::ElementOpenEnd, ">"),
+            (SyntaxKind::ElementText, "hi"),
+            (SyntaxKind::ElementClose, "</span>"),
+            (SyntaxKind::ElementClose, "</div>"),
         ]
     );
 }
@@ -364,15 +376,15 @@ fn element_nested_braces_in_expr() {
     assert_eq!(
         lex("<div>{foo(bar)}</div>"),
         vec![
-            Token::ElementOpen("div".into()),
-            Token::ElementOpenEnd,
-            Token::LBrace,
-            Token::Ident("foo".into()),
-            Token::LParen,
-            Token::Ident("bar".into()),
-            Token::RParen,
-            Token::RBrace,
-            Token::ElementClose("div".into()),
+            (SyntaxKind::ElementOpen, "<div"),
+            (SyntaxKind::ElementOpenEnd, ">"),
+            (SyntaxKind::LBrace, "{"),
+            (SyntaxKind::Ident, "foo"),
+            (SyntaxKind::LParen, "("),
+            (SyntaxKind::Ident, "bar"),
+            (SyntaxKind::RParen, ")"),
+            (SyntaxKind::RBrace, "}"),
+            (SyntaxKind::ElementClose, "</div>"),
         ]
     );
 }
@@ -382,12 +394,12 @@ fn element_attr_hyphenated() {
     assert_eq!(
         lex("<div data-id=\"x\"></div>"),
         vec![
-            Token::ElementOpen("div".into()),
-            Token::ElementAttr("data-id".into()),
-            Token::Assign,
-            Token::StringLit("x".into()),
-            Token::ElementOpenEnd,
-            Token::ElementClose("div".into()),
+            (SyntaxKind::ElementOpen, "<div"),
+            (SyntaxKind::ElementAttr, "data-id"),
+            (SyntaxKind::Assign, "="),
+            (SyntaxKind::StringLit, "\"x\""),
+            (SyntaxKind::ElementOpenEnd, ">"),
+            (SyntaxKind::ElementClose, "</div>"),
         ]
     );
 }
@@ -397,9 +409,9 @@ fn element_attr_boolean() {
     assert_eq!(
         lex("<input disabled>"),
         vec![
-            Token::ElementOpen("input".into()),
-            Token::ElementAttr("disabled".into()),
-            Token::ElementOpenEnd,
+            (SyntaxKind::ElementOpen, "<input"),
+            (SyntaxKind::ElementAttr, "disabled"),
+            (SyntaxKind::ElementOpenEnd, ">"),
         ]
     );
 }
@@ -409,9 +421,18 @@ fn repeted_tag_closers() {
     assert_eq!(
         lex("</div></div></div>"),
         vec![
-            Token::ElementClose("div".into()),
-            Token::ElementClose("div".into()),
-            Token::ElementClose("div".into()),
+            (SyntaxKind::ElementClose, "</div>"),
+            (SyntaxKind::ElementClose, "</div>"),
+            (SyntaxKind::ElementClose, "</div>"),
         ]
     );
+}
+
+#[test]
+fn build_cst_is_lossless() {
+    let input = "let x = 42";
+    let (node, diags) = build_syntax_tree(input);
+    assert!(diags.is_empty());
+    assert_eq!(node.kind(), SyntaxKind::Root);
+    assert_eq!(node.text().to_string(), input);
 }
